@@ -9,7 +9,7 @@ MY TOOL SHED — install on your Pixel 10 Pro
 
 IMPORTANT
 - All tool data and photos are kept in local browser storage on THAT phone (not uploaded to GitHub).
-- Download JSON backups via Settings regularly; losing/clearing Chrome site data can erase records.
+- Download JSON backups from the Backup tab regularly; losing/clearing Chrome site data can erase records.
 - Keep the same website URL to continue accessing existing records.
 - Opening index.html directly from Files can be used to try the app, but install/offline PWA needs hosting on HTTPS.
 
