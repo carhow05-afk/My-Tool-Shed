@@ -8,8 +8,8 @@ MY TOOL SHED — install on your Pixel 10 Pro
 5. Open My Tool Shed from your home screen. It works offline after the first online load.
 
 IMPORTANT
-- Tools and photos are stored in this browser. If you sign in (Sync & backup), they also sync to your own Supabase project.
-- Download JSON backups regularly.
+- Tools and photos are stored only in this browser on this phone. Nothing is uploaded.
+- Download JSON backups regularly from the Backup button.
 - Keep the same website URL to continue accessing existing records.
 - Opening index.html directly from Files can be used to try the app, but install/offline PWA needs hosting on HTTPS.
 
