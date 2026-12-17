@@ -120,7 +120,7 @@ dd{margin:0;text-align:right;overflow-wrap:anywhere;min-width:0;white-space:pre-
 <nav aria-label="Main"><div>
   <button type="button" id="navTools"><i><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11 12 4l8 7v9H4z"/><path d="M10 20v-6h4v6"/></svg></i>Shed</button>
   <button type="button" id="navLoan"><i><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg><em id="loanCount" hidden></em></i>On loan</button>
-  <button type="button" id="settingsBtn"><i><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4-4 4 4 4-4M5 20h14"/></svg></i>Backup</button>
+  <button type="button" id="settingsBtn"><i><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4-4 4 4 4-4M5 20h14"/></svg></i>Sync &amp; backup</button>
 </div></nav>
 
 <dialog id="viewDialog" aria-labelledby="viewTitle">
@@ -165,10 +165,21 @@ dd{margin:0;text-align:right;overflow-wrap:anywhere;min-width:0;white-space:pre-
 </dialog>
 
 <dialog id="settingsDialog" aria-labelledby="backupTitle">
-  <div class="sheethead"><h2 id="backupTitle">Backup</h2><button class="round" type="button" data-close aria-label="Close">✕</button></div>
+  <div class="sheethead"><h2 id="backupTitle">Sync &amp; backup</h2><button class="round" type="button" data-close aria-label="Close">✕</button></div>
   <div class="body">
-    <p class="hint">Your tools and photos live only in this browser on this phone. Clearing site data or changing phones can erase them, so back up often.</p>
-    <button class="btn main" type="button" id="exportBtn">Download backup (.json)</button>
+    <p class="hint" id="syncStatus" role="status"></p>
+    <form id="authForm">
+      <label for="email">Email</label><input class="field" id="email" type="email" autocomplete="username" required>
+      <label for="password">Password</label><input class="field" id="password" type="password" autocomplete="current-password" minlength="8" required>
+      <button class="btn main" type="submit">Sign in</button>
+      <button class="btn" type="button" id="signUpBtn">Create account</button>
+    </form>
+    <div id="account" hidden>
+      <button class="btn main" type="button" id="syncBtn">Sync now</button>
+      <button class="btn" type="button" id="signOutBtn">Sign out</button>
+    </div>
+    <p class="hint">Signed in, your tools and photos sync between your devices. Keep an occasional backup too.</p>
+    <button class="btn" type="button" id="exportBtn">Download backup (.json)</button>
     <button class="btn" type="button" id="csvBtn">Export spreadsheet (.csv)</button>
     <p class="hint">The spreadsheet has no photos. Use the backup to keep them.</p>
     <label for="importFile">Restore a backup</label><input class="field" id="importFile" type="file" accept="application/json,.json">
@@ -187,18 +198,151 @@ const fields=['name','brand','model','category','location','serial','quantity','
 const CATEGORIES=['Power tools','Hand tools','Measuring','Electrical','Plumbing','Decorating','Garden','Accessories','Safety equipment','Other'];
 let items=[],editing=null,viewing=null,photoData='',active='All',loansOnly=false,newestFirst=false;
 
-const load=()=>{
-  try{
-    const data=JSON.parse(localStorage.getItem(KEY)||'[]');
-    items=Array.isArray(data)?data.map(({purchaseDate,price,...rest})=>rest):[];
-  }catch{items=[]}
-};
-const save=()=>{
-  try{localStorage.setItem(KEY,JSON.stringify(items));return true}
-  catch{alert('Unable to save. Your phone may be out of browser storage. Download a backup and try removing some photos.');return false}
+const SUPA_URL='https://txfrzrwajpnbyfhpwptw.supabase.co';
+// Publishable key: safe to be public. Row level security limits each account to its own rows.
+const SUPA_KEY='sb_publishable_5TenJ-tgeOpNuXrfVCRbhQ_GsuqdenJ';
+const SESSION='my-tool-shed-session';
+// dirty: changes not yet uploaded. cursor: newest server change already downloaded.
+let dirty={},cursor='',owner='',db=null;
+
+const openDb=()=>new Promise((resolve,reject)=>{
+  const r=indexedDB.open('my-tool-shed',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('state');
+  r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
+});
+const idb=(mode,fn)=>new Promise((resolve,reject)=>{
+  const t=db.transaction('state',mode),r=fn(t.objectStore('state'));
+  t.oncomplete=()=>resolve(r.result);t.onerror=t.onabort=()=>reject(t.error);
+});
+const persist=()=>idb('readwrite',st=>st.put({items,dirty,cursor,owner},'main'));
+
+const load=async()=>{
+  db=await openDb();
+  const state=await idb('readonly',st=>st.get('main'));
+  if(state){({items,dirty,cursor,owner}=state);return}
+  // First run of this version: copy the old list across. The old copy is left in place.
+  let old=[];
+  try{old=JSON.parse(localStorage.getItem(KEY)||'[]')}catch{}
+  items=Array.isArray(old)?old.map(({purchaseDate,price,...rest})=>rest):[];
+  // Dated 1970 so that any later edit made on another device wins.
+  items.forEach(x=>dirty[x.id]={at:new Date(0).toISOString(),deleted:false});
+  await persist();
 };
 // Apply a change, and undo it if the phone refuses to store it.
-const commit=next=>{const prev=items;items=next;if(save())return true;items=prev;return false};
+const commit=async next=>{
+  const prev=items,prevDirty=dirty,at=new Date().toISOString();
+  const before=new Map(prev.map(x=>[x.id,x]));
+  dirty={...dirty};
+  next.forEach(x=>{if(before.get(x.id)!==x)dirty[x.id]={at,deleted:false};before.delete(x.id)});
+  before.forEach((x,id)=>dirty[id]={at,deleted:true});
+  items=next;
+  try{await persist()}
+  catch{items=prev;dirty=prevDirty;alert('Unable to save. Your phone may be out of browser storage. Download a backup and try removing some photos.');return false}
+  sync();
+  return true;
+};
+
+const cleanTool=x=>{
+  const o={id:x.id,photo:typeof x.photo==='string'&&x.photo.startsWith('data:image/')?x.photo:''};
+  fields.forEach(k=>o[k]=typeof x[k]==='string'||typeof x[k]==='number'?String(x[k]).slice(0,2000):'');
+  return o;
+};
+
+const getSession=()=>{try{return JSON.parse(localStorage.getItem(SESSION))}catch{return null}};
+const setSession=d=>{
+  if(d)localStorage.setItem(SESSION,JSON.stringify({token:d.access_token,refresh:d.refresh_token,expires:Date.now()+d.expires_in*1000,user:d.user.id,email:d.user.email}));
+  else localStorage.removeItem(SESSION);
+};
+async function api(path,{body,token,headers={},method}={}){
+  const r=await fetch(SUPA_URL+path,{method:method||(body?'POST':'GET'),body:body&&JSON.stringify(body),
+    headers:{apikey:SUPA_KEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...headers}});
+  const text=await r.text(),data=text?JSON.parse(text):null;
+  if(!r.ok){const e=Error(data?.msg||data?.error_description||data?.message||'Request failed ('+r.status+')');e.status=r.status;throw e}
+  return data;
+}
+async function token(){
+  let s=getSession();if(!s)return null;
+  if(Date.now()>s.expires-60000){
+    try{setSession(await api('/auth/v1/token?grant_type=refresh_token',{body:{refresh_token:s.refresh}}))}
+    catch(e){if(e.status===400||e.status===401||e.status===403){setSession(null);showAccount('Please sign in again.')}throw e}
+    s=getSession();
+  }
+  return s.token;
+}
+
+async function push(t){
+  const ids=Object.keys(dirty);
+  // Small batches, because photos make each record large.
+  for(let i=0;i<ids.length;i+=10){
+    const sent=ids.slice(i,i+10).filter(id=>dirty[id]).map(id=>[id,dirty[id]]);
+    if(!sent.length)continue;
+    const byId=new Map(items.map(x=>[x.id,x]));
+    const rows=sent.map(([id,d])=>({id,deleted:d.deleted,edited_at:d.at,data:d.deleted?{}:byId.get(id)||{}}));
+    await api('/rest/v1/tools?on_conflict=user_id,id',{body:rows,token:t,headers:{Prefer:'resolution=merge-duplicates,return=minimal'}});
+    sent.forEach(([id,d])=>{if(dirty[id]===d)delete dirty[id]});
+    await persist();
+  }
+}
+async function pull(t){
+  // Look back a minute so a change saved while the last download ran is not missed.
+  const since=cursor?new Date(Date.parse(cursor)-60000).toISOString():new Date(0).toISOString();
+  for(let offset=0;;offset+=100){
+    const rows=await api('/rest/v1/tools?select=id,data,deleted,synced_at&synced_at=gt.'+encodeURIComponent(since)+'&order=synced_at,id&limit=100&offset='+offset,{token:t});
+    const map=new Map(items.map(x=>[x.id,x]));
+    rows.forEach(r=>{
+      if(dirty[r.id])return;
+      if(r.deleted)map.delete(r.id);else map.set(r.id,cleanTool({...r.data,id:r.id}));
+    });
+    items=[...map.values()];
+    if(rows.length)cursor=rows[rows.length-1].synced_at;
+    await persist();
+    if(rows.length<100)break;
+  }
+}
+
+let syncing=false,again=false;
+async function sync(){
+  if(!db||!getSession())return;
+  if(syncing){again=true;return}
+  syncing=true;showAccount('Syncing…');
+  try{
+    do{again=false;const t=await token();await push(t);await pull(t)}while(again);
+    showAccount('Synced at '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'.');
+  }catch(e){
+    showAccount(navigator.onLine?'Sync failed: '+e.message:'Offline. Changes will sync later.');
+  }finally{syncing=false;render()}
+}
+function showAccount(message){
+  const s=getSession();
+  $('authForm').hidden=!!s;$('account').hidden=!s;
+  $('syncStatus').textContent=s?'Signed in as '+s.email+'. '+(message||''):(message||'Not signed in. Your tools are only on this device.');
+}
+async function signedIn(d){
+  if(owner&&owner!==d.user.id&&items.length&&!confirm('The tools on this device belong to a different account. Copy them into this one?'))return;
+  if(owner!==d.user.id){
+    if(owner){const at=new Date().toISOString();dirty={};items.forEach(x=>dirty[x.id]={at,deleted:false})}
+    owner=d.user.id;cursor='';await persist();
+  }
+  setSession(d);$('password').value='';showAccount();
+  navigator.storage?.persist?.();
+  sync();
+}
+async function auth(create){
+  if(!$('authForm').reportValidity())return;
+  const body={email:$('email').value.trim(),password:$('password').value};
+  showAccount('Please wait…');
+  try{
+    const d=await api(create?'/auth/v1/signup':'/auth/v1/token?grant_type=password',{body});
+    if(d.access_token)await signedIn(d);
+    else showAccount('Check your email and tap the confirmation link, then sign in here.');
+  }catch(e){showAccount(e.message)}
+}
+$('authForm').onsubmit=e=>{e.preventDefault();auth(false)};
+$('signUpBtn').onclick=()=>auth(true);
+$('syncBtn').onclick=sync;
+$('signOutBtn').onclick=()=>{setSession(null);showAccount()};
+addEventListener('online',sync);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
 
 const toast=message=>{
   const t=$('toast');
@@ -272,12 +416,12 @@ function openView(id){
   const x=items.find(t=>t.id===id);if(!x)return;
   viewing=id;fillView(x);$('viewDialog').showModal();
 }
-$('loanBtn').onclick=()=>{
+$('loanBtn').onclick=async()=>{
   const x=items.find(t=>t.id===viewing);if(!x)return;
   const who=x.borrower?'':$('lendTo').value.trim();
   if(!x.borrower&&!who){$('lendTo').focus();toast('Enter who is borrowing it');return}
   const next={...x,borrower:who};
-  if(!commit(items.map(t=>t.id===viewing?next:t)))return;
+  if(!await commit(items.map(t=>t.id===viewing?next:t)))return;
   fillView(next);render();toast(who?'Lent to '+who:'Marked as returned');
 };
 $('editBtn').onclick=()=>{$('viewDialog').close();openTool(viewing)};
@@ -327,18 +471,18 @@ $('photo').onchange=readPhoto;
 $('camera').onchange=readPhoto;
 $('removePhoto').onclick=()=>setPhoto('');
 
-$('toolForm').onsubmit=e=>{
+$('toolForm').onsubmit=async e=>{
   e.preventDefault();
   const x={id:editing||((window.crypto&&crypto.randomUUID)?crypto.randomUUID():Date.now()+'-'+Math.random()),photo:photoData};
   fields.forEach(k=>x[k]=$(k).value.trim());
   x.quantity=Math.max(1,Number(x.quantity)||1);
   if(!x.name)return;
-  if(!commit(editing?items.map(t=>t.id===editing?x:t):[...items,x]))return;
+  if(!await commit(editing?items.map(t=>t.id===editing?x:t):[...items,x]))return;
   $('toolDialog').close();render();toast(editing?'Tool updated':'Tool added');
 };
-$('deleteBtn').onclick=()=>{
+$('deleteBtn').onclick=async()=>{
   if(!confirm('Permanently delete this tool?'))return;
-  if(!commit(items.filter(x=>x.id!==editing)))return;
+  if(!await commit(items.filter(x=>x.id!==editing)))return;
   $('toolDialog').close();render();toast('Tool deleted');
 };
 
@@ -364,14 +508,10 @@ $('importFile').onchange=async e=>{
     const raw=JSON.parse(await file.text());
     if(raw.format!=='my-tool-shed'||!Array.isArray(raw.tools)||raw.tools.length>50000)throw Error('Not a valid My Tool Shed backup');
     if(!confirm('Restore '+raw.tools.length+' records? Existing matching records will be updated.'))return;
-    const clean=raw.tools.filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&typeof x.name==='string').map(x=>{
-      const o={id:x.id,photo:typeof x.photo==='string'&&x.photo.startsWith('data:image/')?x.photo:''};
-      fields.forEach(k=>o[k]=typeof x[k]==='string'||typeof x[k]==='number'?String(x[k]).slice(0,2000):'');
-      return o;
-    });
+    const clean=raw.tools.filter(x=>x&&typeof x==='object'&&typeof x.id==='string'&&typeof x.name==='string').map(cleanTool);
     const merged=new Map(items.map(x=>[x.id,x]));
     clean.forEach(x=>merged.set(x.id,x));
-    if(!commit([...merged.values()]))return;
+    if(!await commit([...merged.values()]))return;
     render();$('settingsDialog').close();toast('Backup restored: '+clean.length+' tools');
   }catch(err){alert('Unable to restore: '+err.message)}
   finally{e.target.value=''}
@@ -389,7 +529,8 @@ document.querySelectorAll('dialog').forEach(d=>{
   if(d.id!=='toolDialog')d.addEventListener('click',e=>{if(e.target===d)d.close()});
 });
 
-load();render();
+showAccount();
+load().then(()=>{render();sync()}).catch(()=>alert('Unable to open storage on this device. Close other copies of the app and reopen it.'));
 if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('./sw.js').catch(()=>{});
 })();
 </script>
